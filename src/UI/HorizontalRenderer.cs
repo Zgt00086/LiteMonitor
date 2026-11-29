@@ -15,6 +15,9 @@ namespace LiteMonitor
         public static void Render(Graphics g, Theme t, List<Column> cols, int panelWidth)
         {
             int panelHeight = (int)g.VisibleClipBounds.Height;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
 
             using (var bg = new SolidBrush(ThemeManager.ParseColor(t.Color.Background)))
                 g.FillRectangle(bg, new Rectangle(0, 0, panelWidth, panelHeight));

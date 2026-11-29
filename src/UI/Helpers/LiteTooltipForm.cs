@@ -226,7 +226,7 @@ namespace LiteMonitor.src.UI.Helpers
             // 极速绘制模式
             var g = e.Graphics;
             g.PixelOffsetMode = PixelOffsetMode.None; // 锐利线条
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit; // 清晰文字
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit; // fix: 置顶悬浮窗透明底灰度抗锯齿
 
             // 1. 背景
             using (var b = new SolidBrush(_bgColor))

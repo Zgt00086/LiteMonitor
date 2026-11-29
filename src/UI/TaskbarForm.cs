@@ -3,6 +3,8 @@ using LiteMonitor.src.UI.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Drawing;
+using System.Drawing.Imaging;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using static LiteMonitor.src.UI.Helpers.NativeMethods;
 
@@ -14,6 +16,21 @@ namespace LiteMonitor
         private readonly UIController _ui;
         private readonly MainForm _mainForm;
         private readonly System.Windows.Forms.Timer _timer = new();
+        private readonly System.Windows.Forms.Timer _followTimer = new();
+        private bool _lastFullscreen;
+        private bool _posLocked;
+        private DateTime _resumePlacementAfter = DateTime.MinValue;
+        private int _lockLeft, _lockTop;
+
+        [StructLayout(LayoutKind.Sequential)]
+        public struct WINDOWPOS
+        {
+            public IntPtr hwnd, hwndInsertAfter;
+            public int x, y, cx, cy;
+            public uint flags;
+        }
+        private bool _hasGoodPos;
+        private int _goodLeft, _goodTop;
 
         // ★★★ 双助手架构 ★★★
         private readonly TaskbarWinHelper _winHelper;
@@ -36,6 +53,12 @@ namespace LiteMonitor
         private const int WM_RBUTTONUP = 0x0205;
         private const int WM_LBUTTONDBLCLK = 0x0203;
         private bool _isWin11;
+        private Bitmap? _frame;
+
+        private const int WM_NCHITTEST = 0x0084;
+        private const int WM_MOUSEACTIVATE = 0x0021;
+        private const int HTTRANSPARENT = -1;
+        private const int MA_NOACTIVATE = 3;
 
         public TaskbarForm(Settings cfg, UIController ui, MainForm mainForm)
         {
@@ -105,12 +128,32 @@ namespace LiteMonitor
                 _timer.Dispose();
                 _currentMenu?.Dispose();
                 _tooltipHelper?.Dispose();
+                _frame?.Dispose();
             }
             base.Dispose(disposing);
         }
 
         protected override void WndProc(ref Message m)
         {
+            // 仅在用户主动开启“鼠标穿透”时才按像素穿透；
+            // 否则整个任务栏区域都可点击，避免点在文字间隙时右键被吞。
+            if (m.Msg == WM_NCHITTEST && _cfg.TaskbarClickThrough && _frame != null)
+            {
+                int packed = m.LParam.ToInt32();
+                var point = PointToClient(new Point((short)(packed & 0xffff), (short)(packed >> 16)));
+                if (point.X >= 0 && point.Y >= 0 && point.X < _frame.Width && point.Y < _frame.Height
+                    && _frame.GetPixel(point.X, point.Y).A == 0)
+                {
+                    m.Result = new IntPtr(HTTRANSPARENT);
+                    return;
+                }
+            }
+            else if (m.Msg == WM_MOUSEACTIVATE)
+            {
+                m.Result = new IntPtr(MA_NOACTIVATE);
+                return;
+            }
+
             // [Fix] 兼容性修复：在 Win11 25H2 + StartAllBack 环境下，
             // 右键事件会穿透到原生任务栏。
             // 因此不再区分系统版本，统一拦截右键按下和抬起消息。
@@ -146,9 +189,8 @@ namespace LiteMonitor
             }
 
             _currentMenu = MenuManager.Build(_mainForm, _cfg, _ui, "Taskbar");
-            
-            TaskbarWinHelper.ActivateWindow(this.Handle);
             _currentMenu.Show(Cursor.Position);
+            TaskbarWinHelper.ActivateWindow(_currentMenu.Handle);
         }
 
         protected override void OnMouseUp(MouseEventArgs e)
@@ -192,7 +234,15 @@ namespace LiteMonitor
             
             _cols = nextCols; // 确认有效后再更新引用
 
-            _bizHelper.UpdateTaskbarRect(); 
+            _bizHelper.UpdateTaskbarRect();
+
+            // 切回全屏后：等定位冻结期结束、任务栏稳定，再一次性定位并显示。
+            if (!_lastFullscreen && !Visible && _resumePlacementAfter != DateTime.MinValue && DateTime.Now >= _resumePlacementAfter)
+            {
+                _bizHelper.UpdatePlacement(Width);
+                Show();
+                _resumePlacementAfter = DateTime.MinValue;
+            }
             
             // [Fix Part 2] 布局变更检测
             if (_bizHelper.IsVertical())
@@ -222,29 +272,53 @@ namespace LiteMonitor
                 }
             }
             
-            _bizHelper.UpdatePlacement(Width);
+            if (DateTime.Now >= _resumePlacementAfter)
+            {
+                _bizHelper.UpdatePlacement(Width);
+                _goodLeft = Left; _goodTop = Top; _hasGoodPos = true; // 记录稳定时期的正确位置
+            }
             
             _tooltipHelper.UpdateContent();
 
-            Invalidate();
+            RenderFrame();
         }
 
         protected override void OnPaintBackground(PaintEventArgs e)
         {
-            e.Graphics.Clear(_bizHelper.TransparentKey);
+            // UpdateLayeredWindow 提供整张 RGBA 帧，禁用 GDI 背景擦除。
         }
 
         protected override void OnPaint(PaintEventArgs e)
         {
-            // ★ 调试验证用：如果消失时出现了一个红块，说明 OnPaint 被调用但 _cols 为空
-            // e.Graphics.FillRectangle(Brushes.Red, 0, 0, 20, 20); 
+            RenderFrame();
+        }
 
-            if (_cols == null) return;
-            var g = e.Graphics;
-            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
-            g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.ClearTypeGridFit;
-            TaskbarRenderer.Render(g, _cols, _bizHelper.LastIsLightTheme);
+        // 分层窗口改用 UpdateLayeredWindow 后，系统不再派发 WM_PAINT，
+        // 必须由 Tick 每帧主动提交整张 alpha 位图。
+        internal void RenderFrame()
+        {
+            if (_cols == null || Width <= 0 || Height <= 0) return;
+            Bitmap? bitmap = null;
+            try
+            {
+                bitmap = new Bitmap(Width, Height, PixelFormat.Format32bppPArgb);
+                using (var g = Graphics.FromImage(bitmap))
+                {
+                    // alpha 取 1 而非 0：肉眼几乎无差别，但可避免分层窗口把透明像素的鼠标命中穿透到系统任务栏。
+                    g.Clear(Color.FromArgb(1, 0, 0, 0));
+                    g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
+                    g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+                    g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
+                    TaskbarRenderer.Render(g, _cols, _bizHelper.LastIsLightTheme);
+                }
+                NativeMethods.UpdateLayeredContent(Handle, bitmap);
+                _frame?.Dispose();
+                _frame = bitmap; // 保留当前帧供 WM_NCHITTEST 做逐像素命中测试。
+            }
+            catch
+            {
+                bitmap?.Dispose(); // 首次提交可能因窗口尚未就绪失败，等待下一帧重试。
+            }
         }
 
         protected override CreateParams CreateParams

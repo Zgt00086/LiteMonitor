@@ -22,6 +22,7 @@ namespace LiteMonitor
         public static void Render(Graphics g, List<GroupLayoutInfo> groups, Theme t)
         {
             g.SmoothingMode = SmoothingMode.AntiAlias;
+            g.TextRenderingHint = System.Drawing.Text.TextRenderingHint.AntiAliasGridFit;
 
             // 1. 绘制背景
             // ★★★ [核心修复] 扩大绘制区域，解决左侧和上侧漏黑边的问题 ★★★

@@ -12,6 +12,10 @@ namespace LiteMonitor
         
         // 字体缓存 - 直接初始化，避免每次渲染都创建字体
         private static Font? _cachedFont = null;
+        private static Font? _emojiFont = null;
+        private static string _fontFamily = "Microsoft YaHei UI";
+        private static float _fontSize = 10;
+        private static bool _fontBold;
 
         // 浅色主题
         private static readonly Color LABEL_LIGHT = Color.FromArgb(20, 20, 20);
@@ -35,15 +39,13 @@ namespace LiteMonitor
         {     
             var s = cfg.GetStyle();
 
-            // ★★★ 修复：先释放旧字体资源，防止 GDI 句柄泄漏 ★★★
-            if (_cachedFont != null)
-            {
-                try { _cachedFont.Dispose(); } catch { }
-                _cachedFont = null;
-            }
-
-            // 无论开关怎么变，这里拿到的永远是正确参数
-            _cachedFont = UIUtils.GetFont(s.Font, s.Size, s.Bold);
+            _fontFamily = s.Font;
+            _fontSize = s.Size;
+            _fontBold = s.Bold;
+            _cachedFont?.Dispose();
+            _cachedFont = CreateFont();
+            _emojiFont?.Dispose();
+            _emojiFont = new Font("Segoe UI Emoji", _fontSize, _fontBold ? FontStyle.Bold : FontStyle.Regular);
 
             // 颜色依然允许自定义
             _useCustom = cfg.TaskbarCustomStyle;
@@ -61,18 +63,22 @@ namespace LiteMonitor
             }
         }
 
+        private static Font CreateFont()
+        {
+            try { return new Font(_fontFamily, _fontSize, _fontBold ? FontStyle.Bold : FontStyle.Regular); }
+            catch { return new Font(SystemFonts.DefaultFont.FontFamily, _fontSize, _fontBold ? FontStyle.Bold : FontStyle.Regular); }
+        }
+
         public static void Render(Graphics g, List<Column> cols, bool light) // <--- 新的
         {
             // [防空策略] 万一还没人调用 ReloadStyle，就自己兜底初始化一次
-            if (_cachedFont == null)
-            {
-                // 兜底：读磁盘配置（仅第一次）
-                ReloadStyle(Settings.Load());
-            }
+            if (_cachedFont == null) ReloadStyle(Settings.Load());
+            try { _ = _cachedFont.Height; }
+            catch { _cachedFont = CreateFont(); }
             
             g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
             g.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit; // fix: 分层透明窗体上 ClearType 子像素渲染产生彩色毛边，改用灰度抗锯齿
 
             // 使用传入的 light 参数，避免每次都查询系统主题瓠
             //bool light = IsSystemLight();
@@ -134,34 +140,27 @@ namespace LiteMonitor
             // ★★★ 修复：如果开启了隐藏标签 (如 IP/Dashboard)，则仅绘制 Value (左对齐) ★★★
             if (hideLabel)
             {
-                TextRenderer.DrawText(
-                    g, value, font, rc, valueColor,
-                    TextFormatFlags.Left |
-                    TextFormatFlags.VerticalCenter |
-                    TextFormatFlags.NoPadding |
-                    TextFormatFlags.NoClipping
-                );
+                DrawText(g, value, font, rc, valueColor, StringAlignment.Near);
                 return;
             }
 
-            // Label 左对齐
-            TextRenderer.DrawText(
-                g, label, font, rc, labelColor,
-                TextFormatFlags.Left |
-                TextFormatFlags.VerticalCenter |
-                TextFormatFlags.NoPadding |
-                TextFormatFlags.NoClipping
-            );
-
-            // Value 右对齐
-            TextRenderer.DrawText(
-                g, value, font, rc, valueColor,
-                TextFormatFlags.Right |
-                TextFormatFlags.VerticalCenter |
-                TextFormatFlags.NoPadding |
-                TextFormatFlags.NoClipping
-            );
+            DrawText(g, label, font, rc, labelColor, StringAlignment.Near);
+            DrawText(g, value, font, rc, valueColor, StringAlignment.Far);
         }
+        private static void DrawText(Graphics g, string text, Font font, Rectangle rc, Color color, StringAlignment alignment)
+        {
+            using var brush = new SolidBrush(color);
+            using var format = new StringFormat(StringFormat.GenericTypographic)
+            {
+                Alignment = alignment,
+                LineAlignment = StringAlignment.Center,
+                FormatFlags = StringFormatFlags.NoClip
+            };
+            // GDI+ 不会对 🔼/🔽 等 emoji 走 GDI 的字体回退，需显式使用 emoji 字体。
+            if (_emojiFont != null && text.Any(char.IsSurrogate)) font = _emojiFont;
+            g.DrawString(text, font, brush, rc, format);
+        }
+
         // [新增] 辅助：根据状态快速获取颜色 (替代原来的 PickColor)
         private static Color GetStateColor(int state, bool light)
         {
